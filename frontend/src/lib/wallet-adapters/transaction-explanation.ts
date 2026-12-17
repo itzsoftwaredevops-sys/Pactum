@@ -30,7 +30,7 @@ import {
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
-import { PACTUM_NETWORK_PASSPHRASE } from '../wallet';
+import { PACTUM_NETWORK_PASSPHRASE } from './network';
 
 /** Maximum accepted base64 XDR length (64 KiB). */
 export const MAX_XDR_BASE64_LENGTH = 65_536;
@@ -245,6 +245,26 @@ const DEFAULT_KNOWN_ASSETS: Readonly<Record<string, KnownAssetInfo>> = Object.fr
   }),
 });
 
+function decimalToStroops(decimalStr: string): string {
+  const trimmed = decimalStr.trim();
+  const match = trimmed.match(/^(-?)(\d+)(?:\.(\d+))?$/);
+  if (!match) return trimmed;
+  const [, sign, intPart, fracPart = ''] = match;
+  const paddedFrac = fracPart.slice(0, 7).padEnd(7, '0');
+  const combined = `${intPart}${paddedFrac}`.replace(/^0+(?=\d)/, '');
+  return `${sign}${combined || '0'}`;
+}
+
+function isLikelyStellarSecret(value: string): boolean {
+  const trimmed = value.trim();
+  if (/^S[A-Z2-7]{55}$/.test(trimmed)) return true;
+  try {
+    return StrKey.isValidEd25519SecretSeed(trimmed);
+  } catch {
+    return false;
+  }
+}
+
 function formatAtomicAmount(raw: string, decimals: number): string | undefined {
   if (!/^-?\d+$/.test(raw)) return undefined;
   const negative = raw.startsWith('-');
@@ -287,6 +307,9 @@ function summarizeBoundedScVal(
         return { summary: String(scValToNative(val)), truncated: false };
       case 'scvSymbol': {
         const sym = val.sym().toString('utf8');
+        if (isLikelyStellarSecret(sym)) {
+          return { summary: '<redacted-secret>', truncated: true };
+        }
         return {
           summary:
             sym.length > MAX_DISPLAY_STRING_LENGTH
@@ -297,6 +320,9 @@ function summarizeBoundedScVal(
       }
       case 'scvString': {
         const str = val.str().toString('utf8');
+        if (isLikelyStellarSecret(str)) {
+          return { summary: '<redacted-secret>', truncated: true };
+        }
         if (str.length > MAX_DISPLAY_STRING_LENGTH) {
           return { summary: `<redacted-string:${str.length}ch>`, truncated: true };
         }
@@ -425,7 +451,7 @@ function resolveClassicAsset(
 function resolveContractAsset(
   contractId: string,
   knownAssets: Readonly<Record<string, KnownAssetInfo>>,
-): { assetCode: string; assetId: string; decimals: number; assetSupported: boolean } {
+): { assetCode: string; assetId: string; decimals?: number; assetSupported: boolean } {
   const info = knownAssets[contractId];
   if (info) {
     return {
@@ -438,7 +464,7 @@ function resolveContractAsset(
   return {
     assetCode: 'UNKNOWN_TOKEN',
     assetId: contractId,
-    decimals: 7,
+    decimals: undefined,
     assetSupported: false,
   };
 }
@@ -490,6 +516,24 @@ export function explainTransactionEnvelope(
   }
 
   const trimmedXdr = base64Xdr.trim();
+  if (
+    options.maxXdrLength !== undefined &&
+    (!Number.isInteger(options.maxXdrLength) || options.maxXdrLength < 1)
+  ) {
+    throw new TransactionExplanationError(
+      'INVALID_XDR',
+      'maxXdrLength must be a positive integer.',
+    );
+  }
+  if (
+    options.maxOperations !== undefined &&
+    (!Number.isInteger(options.maxOperations) || options.maxOperations < 1)
+  ) {
+    throw new TransactionExplanationError(
+      'INVALID_XDR',
+      'maxOperations must be a positive integer.',
+    );
+  }
   const maxXdrLength = Math.min(
     options.maxXdrLength ?? MAX_XDR_BASE64_LENGTH,
     MAX_XDR_BASE64_LENGTH,
@@ -502,8 +546,9 @@ export function explainTransactionEnvelope(
   }
 
   const networkPassphrase = options.networkPassphrase ?? PACTUM_NETWORK_PASSPHRASE;
-  const allowedPassphrases =
-    options.allowedNetworkPassphrases ?? DEFAULT_ALLOWED_PASSPHRASES;
+  const allowedPassphrases = options.allowedNetworkPassphrases
+    ? [...DEFAULT_ALLOWED_PASSPHRASES, ...options.allowedNetworkPassphrases]
+    : DEFAULT_ALLOWED_PASSPHRASES;
   assertAllowedNetwork(networkPassphrase, allowedPassphrases);
 
   let rawEnvelope: xdr.TransactionEnvelope;
@@ -621,14 +666,31 @@ export function explainTransactionEnvelope(
       }
 
       const invokeArgs = hostFn.invokeContract();
+      const targetAddr = invokeArgs.contractAddress();
+      if (targetAddr.switch().name !== 'scAddressTypeContract') {
+        throw new TransactionExplanationError(
+          'INVALID_XDR',
+          `InvokeContract target is not a contract address (${targetAddr.switch().name}).`,
+        );
+      }
       const contractId = StrKey.encodeContract(
-        Buffer.from(invokeArgs.contractAddress().contractId()),
+        Buffer.from(targetAddr.contractId()),
       );
       const functionName = invokeArgs.functionName().toString('utf8');
       const scArgs = invokeArgs.args();
-      const boundedArgs = scArgs.slice(0, MAX_SCVAL_ITEMS).map((a) => summarizeBoundedScVal(a).summary);
+      let hasTruncatedArgs = scArgs.length > MAX_SCVAL_ITEMS;
+      const boundedArgs = scArgs.slice(0, MAX_SCVAL_ITEMS).map((a) => {
+        const res = summarizeBoundedScVal(a);
+        if (res.truncated) hasTruncatedArgs = true;
+        return res.summary;
+      });
       if (scArgs.length > MAX_SCVAL_ITEMS) {
         boundedArgs.push(`...+${scArgs.length - MAX_SCVAL_ITEMS} args`);
+      }
+      if (hasTruncatedArgs) {
+        uncertaintyWarnings.push(
+          `Operation #${index} contains omitted, deeply nested, or redacted arguments; review canonical parameters before authorizing.`,
+        );
       }
 
       const authAddresses = extractSorobanAuthAddresses(invokeOp.auth());
@@ -656,6 +718,11 @@ export function explainTransactionEnvelope(
           `Operation #${index} calls an unexpected contract (${contractId.slice(0, 8)}...${contractId.slice(-4)}).`,
         );
       }
+      if (!knownAction) {
+        uncertaintyWarnings.push(
+          `Operation #${index} calls an unrecognized contract method "${functionName}".`,
+        );
+      }
 
       // Extract transfer/payment semantics for SEP-41 transfer(from, to, amount)
       // or pact funding methods where address/amount arguments are present.
@@ -679,7 +746,9 @@ export function explainTransactionEnvelope(
             assetCode: assetMeta.assetCode,
             assetId: assetMeta.assetId,
             amountRaw,
-            amountFormatted: formatAtomicAmount(amountRaw, assetMeta.decimals),
+            ...(assetMeta.decimals !== undefined
+              ? { amountFormatted: formatAtomicAmount(amountRaw, assetMeta.decimals) }
+              : {}),
             assetSupported: assetMeta.assetSupported,
           };
         }
@@ -690,20 +759,25 @@ export function explainTransactionEnvelope(
           functionName === 'create_pact') &&
         scArgs.length >= 2
       ) {
-        // Inspect bounded args for address + integer amount hints without assuming private memo fields
-        const addresses = scArgs
+        // Separate account addresses (G...) from contract addresses (C...) so
+        // asset contracts are never misidentified as the counterparty/recipient.
+        const allAddresses = scArgs
           .map((a) => tryExtractAddress(a))
           .filter((a): a is string => Boolean(a));
+        const accountAddresses = allAddresses.filter((a) => a.startsWith('G'));
+        const contractAddresses = allAddresses.filter((a) => a.startsWith('C'));
         const amounts = scArgs
           .map((a) => tryExtractIntegerString(a))
           .filter((a): a is string => Boolean(a));
-        if (addresses.length >= 1) {
-          recipient = addresses[addresses.length - 1];
+
+        if (accountAddresses.length >= 2) {
+          sender = accountAddresses[0];
+          recipient = accountAddresses[1];
+        } else if (accountAddresses.length === 1) {
+          recipient = accountAddresses[0];
         }
-        if (addresses.length >= 2) {
-          sender = addresses[0];
-        }
-        const assetContractArg = addresses.find((a) => a.startsWith('C'));
+
+        const assetContractArg = contractAddresses[0];
         if (assetContractArg && amounts.length >= 1) {
           const assetMeta = resolveContractAsset(assetContractArg, knownAssets);
           if (!assetMeta.assetSupported) {
@@ -716,10 +790,14 @@ export function explainTransactionEnvelope(
             assetCode: assetMeta.assetCode,
             assetId: assetMeta.assetId,
             amountRaw: amounts[amounts.length - 1],
-            amountFormatted: formatAtomicAmount(
-              amounts[amounts.length - 1],
-              assetMeta.decimals,
-            ),
+            ...(assetMeta.decimals !== undefined
+              ? {
+                  amountFormatted: formatAtomicAmount(
+                    amounts[amounts.length - 1],
+                    assetMeta.decimals,
+                  ),
+                }
+              : {}),
             assetSupported: assetMeta.assetSupported,
           };
         }
@@ -760,7 +838,7 @@ export function explainTransactionEnvelope(
       const transfer: ExplainedAssetAmount = {
         assetCode: assetMeta.assetCode,
         assetId: assetMeta.assetId,
-        amountRaw: op.amount,
+        amountRaw: decimalToStroops(op.amount),
         amountFormatted: op.amount,
         assetSupported: assetMeta.assetSupported,
       };
@@ -782,7 +860,7 @@ export function explainTransactionEnvelope(
       const transfer: ExplainedAssetAmount = {
         assetCode: assetMeta.assetCode,
         assetId: assetMeta.assetId,
-        amountRaw: op.startingBalance,
+        amountRaw: decimalToStroops(op.startingBalance),
         amountFormatted: op.startingBalance,
         assetSupported: assetMeta.assetSupported,
       };
@@ -920,33 +998,32 @@ export function assertExplanationMatchesIntent(
     }
   }
 
-  if (expected.contractId || expected.functionName) {
-    const matchingCall = explanation.operations.find(
-      (op): op is ExplainedSorobanCall =>
-        op.kind === 'contract_call' &&
-        (!expected.contractId || op.contractId === expected.contractId) &&
-        (!expected.functionName || op.functionName === expected.functionName),
-    );
-    if (!matchingCall) {
-      throw new TransactionExplanationError(
-        'INTENT_MISMATCH',
-        'Canonical transaction does not contain the expected Soroban contract call.',
-      );
-    }
-  }
+  const hasCallExpectation = Boolean(expected.contractId || expected.functionName);
+  const hasTransferExpectation = Boolean(
+    expected.recipient || expected.assetId || expected.amountRaw,
+  );
 
-  if (expected.recipient || expected.assetId || expected.amountRaw) {
-    const matchingTransfer = explanation.operations.find((op) => {
+  if (hasCallExpectation || hasTransferExpectation) {
+    const matchingOp = explanation.operations.find((op) => {
       if (op.kind === 'unsupported') return false;
-      const recipientOk = !expected.recipient || op.recipient === expected.recipient;
-      const assetOk = !expected.assetId || op.transfer?.assetId === expected.assetId;
-      const amountOk = !expected.amountRaw || op.transfer?.amountRaw === expected.amountRaw;
-      return recipientOk && assetOk && amountOk;
+      if (hasCallExpectation) {
+        if (op.kind !== 'contract_call') return false;
+        if (expected.contractId && op.contractId !== expected.contractId) return false;
+        if (expected.functionName && op.functionName !== expected.functionName) return false;
+      }
+      if (hasTransferExpectation) {
+        if (expected.recipient && op.recipient !== expected.recipient) return false;
+        if (expected.assetId && op.transfer?.assetId !== expected.assetId) return false;
+        if (expected.amountRaw && op.transfer?.amountRaw !== expected.amountRaw) return false;
+      }
+      return true;
     });
-    if (!matchingTransfer) {
+    if (!matchingOp) {
       throw new TransactionExplanationError(
         'INTENT_MISMATCH',
-        'Canonical transaction asset, amount, or recipient differs from the displayed intent.',
+        hasCallExpectation && !hasTransferExpectation
+          ? 'Canonical transaction does not contain the expected Soroban contract call.'
+          : 'Canonical transaction contract call, asset, amount, or recipient differs from the displayed intent.',
       );
     }
   }

@@ -1,18 +1,17 @@
-import { Networks } from '@stellar/stellar-sdk';
 import {
   isConnected as freighterIsConnected,
   requestAccess as freighterRequestAccess,
   getAddress as freighterGetAddress,
   getNetwork as freighterGetNetwork,
 } from '@stellar/freighter-api';
+import { Networks } from '@stellar/stellar-sdk';
 import { isStellarAddress } from './stellar';
 import { LedgerAdapter } from './wallet-adapters/ledger-adapter';
+import { PACTUM_NETWORK_PASSPHRASE } from './wallet-adapters/network';
 
 export type WalletProvider = 'freighter' | 'albedo' | 'ledger' | 'web3auth';
 
-export const PACTUM_NETWORK_PASSPHRASE =
-  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STELLAR_NETWORK_PASSPHRASE) ||
-  Networks.TESTNET;
+export { PACTUM_NETWORK_PASSPHRASE };
 export const PACTUM_NETWORK_NAME = 'TESTNET';
 export const FREIGHTER_HOMEPAGE = 'https://www.freighter.app/';
 

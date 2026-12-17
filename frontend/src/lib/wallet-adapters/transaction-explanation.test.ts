@@ -17,7 +17,7 @@ import {
   TransactionExplanationError,
   assertExplanationMatchesIntent,
   explainTransactionEnvelope,
-} from './transaction-explanation';
+} from '../wallet';
 
 // Deterministic Stellar Testnet fixtures (derived from fixed 32-byte seeds — never real keys)
 const SOURCE_KP = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1));
@@ -49,9 +49,9 @@ function buildSorobanTxXdr(params: {
   const tx = new TransactionBuilder(account, {
     fee: '100000',
     networkPassphrase: params.networkPassphrase ?? Networks.TESTNET,
+    timebounds: { minTime: 0, maxTime: 1_900_000_000 },
   })
     .addOperation(op)
-    .setTimeout(60)
     .build();
   return tx.toXDR();
 }
@@ -74,8 +74,22 @@ describe('explainTransactionEnvelope (PACT-058)', () => {
       expectedContractIds: [PACTUM_CONTRACT],
     });
 
+    const independentHash = TransactionBuilder.fromXDR(xdrStr, Networks.TESTNET)
+      .hash()
+      .toString('hex');
+    const mutatedXdr = buildSorobanTxXdr({
+      contractId: PACTUM_CONTRACT,
+      method: 'attest',
+      args: [
+        xdr.ScVal.scvU64(xdr.Uint64.fromString('43')),
+        xdr.ScVal.scvSymbol('delivered'),
+      ],
+      sequence: '100',
+    });
+
     expect(explanation.envelopeType).toBe('tx_v1');
-    expect(explanation.txHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(explanation.txHash).toBe(independentHash);
+    expect(explainTransactionEnvelope(mutatedXdr).txHash).not.toBe(independentHash);
     expect(explanation.sourceAccount).toBe(SOURCE_KP.publicKey());
     expect(explanation.sequence).toBe('101');
     expect(explanation.hasUnsupportedOperations).toBe(false);
@@ -369,6 +383,62 @@ describe('explainTransactionEnvelope (PACT-058)', () => {
     const sorobanExp = explainTransactionEnvelope(unknownTokenXdr);
     expect(sorobanExp.hasUnsupportedAssets).toBe(true);
     expect(sorobanExp.canAutoApprove).toBe(false);
+    const op = sorobanExp.operations[0];
+    if (op.kind === 'contract_call') {
+      expect(op.transfer?.amountFormatted).toBeUndefined();
+    }
+    const classicOp = classicExp.operations[0];
+    if (classicOp.kind === 'payment') {
+      expect(classicOp.transfer.amountRaw).toBe('100000000');
+    }
+  });
+
+  it('decodes create_commitment sender, counterparty, and asset contract without confusing contract with recipient', () => {
+    const xdrStr = buildSorobanTxXdr({
+      contractId: PACTUM_CONTRACT,
+      method: 'create_commitment',
+      args: [
+        new Address(SOURCE_KP.publicKey()).toScVal(),
+        new Address(RECIPIENT_KP.publicKey()).toScVal(),
+        new Address(TESTNET_USDC_CONTRACT).toScVal(),
+        nativeToScVal(50_000_000n, { type: 'i128' }),
+      ],
+    });
+
+    const explanation = explainTransactionEnvelope(xdrStr, {
+      expectedContractIds: [PACTUM_CONTRACT],
+    });
+
+    expect(explanation.canAutoApprove).toBe(true);
+    const op = explanation.operations[0];
+    expect(op.kind).toBe('contract_call');
+    if (op.kind === 'contract_call') {
+      expect(op.sender).toBe(SOURCE_KP.publicKey());
+      expect(op.recipient).toBe(RECIPIENT_KP.publicKey());
+      expect(op.transfer?.assetId).toBe(TESTNET_USDC_CONTRACT);
+      expect(op.transfer?.amountRaw).toBe('50000000');
+      expect(op.transfer?.amountFormatted).toBe('5');
+    }
+  });
+
+  it('flags unrecognized contract methods and redacts Stellar secret seeds in short strings', () => {
+    const leakedSecret = SOURCE_KP.secret();
+    const xdrStr = buildSorobanTxXdr({
+      contractId: PACTUM_CONTRACT,
+      method: 'mystery_admin_op',
+      args: [xdr.ScVal.scvString(leakedSecret)],
+    });
+
+    const explanation = explainTransactionEnvelope(xdrStr, {
+      expectedContractIds: [PACTUM_CONTRACT],
+    });
+    expect(explanation.canAutoApprove).toBe(false);
+    expect(
+      explanation.uncertaintyWarnings.some((w) => w.includes('unrecognized contract method')),
+    ).toBe(true);
+    const serialized = JSON.stringify(explanation);
+    expect(serialized).not.toContain(leakedSecret);
+    expect(serialized).toContain('<redacted-secret>');
   });
 
   it('detects stale sequence, duplicate/retry determinism, and intent divergence', () => {

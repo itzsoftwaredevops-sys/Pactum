@@ -2,6 +2,7 @@ import { Contract, rpc, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import type { WalletProvider } from './wallet';
 import { signTransactionWithWallet } from './wallet-adapters/capability-adapter';
 import {
+  TransactionExplanationError,
   assertExplanationMatchesIntent,
   explainTransactionEnvelope,
   type TransactionExplanation,
@@ -114,6 +115,13 @@ export async function submitGenericSorobanTx({
 
   onStatusUpdate?.('Submitting transaction to Stellar Testnet...');
   const signedTx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  // Fail closed: verify the wallet signed the exact canonical transaction that was explained.
+  if (signedTx.hash().toString('hex') !== explanation.txHash) {
+    throw new TransactionExplanationError(
+      'INTENT_MISMATCH',
+      'Wallet returned a signed transaction whose canonical hash differs from the explained transaction.',
+    );
+  }
   const sendResult = await pool.sendTransaction(signedTx);
   if (sendResult.status === 'ERROR' || sendResult.errorResult) {
     throw new Error(`RPC submission error: ${sendResult.errorResult || sendResult.status}`);
